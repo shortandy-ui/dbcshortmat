@@ -190,16 +190,27 @@ async function saveRemote(data) {
   } catch (e) { return false; }
 }
 
+const MAX_BACKUPS = 3; // newest backups kept; older ones are removed automatically
+
 async function saveBackup(data, label) {
   const ts = new Date().toISOString();
+  // 1. Write the new backup first — nothing is ever deleted until this succeeds.
   await window.storage.set(`datchworth-backup-${ts}`, JSON.stringify(data), true);
   let index = [];
   try {
     const res = await window.storage.get("datchworth-backups-index", true);
     index = res ? JSON.parse(res.value) : [];
   } catch (e) { /* no index yet */ }
-  const nextIndex = [{ ts, label: label || "" }, ...index].slice(0, 30);
+  const combined = [{ ts, label: label || "" }, ...index];
+  const nextIndex = combined.slice(0, MAX_BACKUPS);
+  const dropped = combined.slice(MAX_BACKUPS);
+  // 2. Update the list. If this fails the error propagates and nothing is deleted.
   await window.storage.set("datchworth-backups-index", JSON.stringify(nextIndex), true);
+  // 3. Only now remove the surplus oldest backups (best effort — a failure here just
+  //    leaves an unlisted old file behind, never loses a listed backup).
+  for (const old of dropped) {
+    try { await window.storage.delete(`datchworth-backup-${old.ts}`, true); } catch (e) { /* ignore */ }
+  }
   return ts;
 }
 
@@ -1017,8 +1028,8 @@ function TeamSetup({ data, persist, flash }) {
     next.teamMembers = {};
     next.matches = [];
     next.locked = false;
-    await persist(next);
-    flash(`Format set to ${n} teams`);
+    const ok = await persist(next);
+    flash(ok ? `Format set to ${n} teams` : "Couldn't reach the server — try saving again in a moment");
   };
 
   const setWeeksSetting = async (n) => {
@@ -1028,8 +1039,8 @@ function TeamSetup({ data, persist, flash }) {
   const saveNames = async () => {
     const next = structuredClone(data);
     next.teams = nameDraft.map((n, i) => n.trim() || `Team ${i + 1}`);
-    await persist(next);
-    flash("Team names saved");
+    const ok = await persist(next);
+    flash(ok ? "Team names saved" : "Couldn't reach the server — try saving again in a moment");
   };
 
   const teamIndexByNameForMembers = new Map(data.teams.map((t, i) => [t.trim().toLowerCase(), i]));
@@ -1064,10 +1075,12 @@ function TeamSetup({ data, persist, flash }) {
       return;
     }
 
-    await persist({ ...data, teamMembers: membersByIndex });
+    const ok = await persist({ ...data, teamMembers: membersByIndex });
     setMembersPasteErrors([]);
-    setMembersPasteText("");
-    flash(`Team members loaded for ${Object.keys(membersByIndex).length} teams`);
+    if (ok) setMembersPasteText("");
+    flash(ok
+      ? `Team members loaded for ${Object.keys(membersByIndex).length} teams`
+      : "Couldn't reach the server — nothing was lost, your pasted text is still here. Try again.");
   };
 
   const generate = async () => {
@@ -1080,8 +1093,8 @@ function TeamSetup({ data, persist, flash }) {
     const next = structuredClone(data);
     next.matches = generateFixtures(teamCount, weeksSetting);
     next.locked = false;
-    await persist(next);
-    flash(`Fixtures generated: ${weeksSetting} weeks, ${next.matches.length} matches`);
+    const ok = await persist(next);
+    flash(ok ? `Fixtures generated: ${weeksSetting} weeks, ${next.matches.length} matches` : "Couldn't reach the server — try saving again in a moment");
   };
 
   const validRinkSet = new Map(rinks.map((r) => [r.toLowerCase(), r]));
@@ -1200,10 +1213,12 @@ function TeamSetup({ data, persist, flash }) {
     const next = structuredClone(data);
     next.matches = matches;
     next.locked = false;
-    await persist(next);
+    const ok = await persist(next);
     setPasteErrors([]);
-    setPasteText("");
-    flash(`Fixtures loaded: ${matches.length} matches across ${Math.ceil(matches.length / matchesPerWeek)} weeks`);
+    if (ok) setPasteText("");
+    flash(ok
+      ? `Fixtures loaded: ${matches.length} matches across ${Math.ceil(matches.length / matchesPerWeek)} weeks`
+      : "Couldn't reach the server — nothing was lost, your pasted text is still here. Try again.");
   };
 
   const weekDates = {};
@@ -1239,8 +1254,10 @@ function TeamSetup({ data, persist, flash }) {
       if (!included[i]) return;
       next.matches.forEach((m) => { if (m.week === w) m.date = included[i]; });
     });
-    await persist(next);
-    flash(`Dates applied to ${Math.min(included.length, weekNums.length)} weeks`);
+    const ok = await persist(next);
+    flash(ok
+      ? `Dates applied to ${Math.min(included.length, weekNums.length)} weeks`
+      : "Couldn't reach the server — try saving again in a moment");
   };
 
   return (
@@ -1438,9 +1455,13 @@ function BackupsPanel({ data, persist, flash }) {
       if (!res) { flash("That backup could not be found"); return; }
       const snapshot = JSON.parse(res.value);
       await saveBackup(data, "Auto-saved before restore");
-      await persist(snapshot);
-      setRestoring(null);
-      flash("Backup restored");
+      const ok = await persist(snapshot);
+      if (ok) {
+        setRestoring(null);
+        flash("Backup restored");
+      } else {
+        flash("Couldn't reach the server — the restore did not save, try again");
+      }
     } catch (e) { flash("Restore failed — try again"); }
   };
 
@@ -1507,18 +1528,26 @@ function ResetPanel({ data, persist, flash }) {
         seasonYear: defaultSeasonYear(),
         autoBackup: data.autoBackup,
       };
-      await persist(next);
-      setLastSnapshot({ data: structuredClone(data), ts: backupTs });
-      setConfirming(false);
-      flash("Reset for the new season");
+      const ok = await persist(next);
+      if (ok) {
+        setLastSnapshot({ data: structuredClone(data), ts: backupTs });
+        setConfirming(false);
+        flash("Reset for the new season");
+      } else {
+        flash("Couldn't reach the server — the reset did not save. Your data is unchanged, try again.");
+      }
     } finally { setBusy(false); }
   };
 
   const undoReset = async () => {
     if (!lastSnapshot) return;
-    await persist(lastSnapshot.data);
-    setLastSnapshot(null);
-    flash("Reset undone — last season's data is back");
+    const ok = await persist(lastSnapshot.data);
+    if (ok) {
+      setLastSnapshot(null);
+      flash("Reset undone — last season's data is back");
+    } else {
+      flash("Couldn't reach the server — try again in a moment");
+    }
   };
 
   const canConfirm = understood && phrase.trim().toUpperCase() === REQUIRED_PHRASE;
